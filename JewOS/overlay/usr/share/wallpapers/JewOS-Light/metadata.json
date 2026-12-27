@@ -1,0 +1,8 @@
+{
+  "KPlugin": {
+    "Id": "JewOS-Light",
+    "Name": "JewOS — Israeli Flag (Light)",
+    "License": "MIT",
+    "Authors": [{"Name": "JewOS"}]
+  }
+}

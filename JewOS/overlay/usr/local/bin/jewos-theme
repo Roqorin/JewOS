@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""jewos-theme — switch JewOS between "Ночной Израиль" and "Светлый Израиль".
+
+  jewos-theme night|light|toggle|status
+
+Applies colour scheme, Plasma style, window decorations and wallpaper with
+KDE's plasma-apply-* tools, falling back to direct config writes when
+plasmashell is not reachable.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG = Path.home() / ".config"
+MARKER = CONFIG / "jewos" / "theme"
+
+THEMES = {
+    "night": {
+        "ru": "Ночной Израиль",
+        "title": "JewOS — Ночной Израиль",
+        "color": "JewOSNight",
+        "desktoptheme": "breeze-dark",
+        "plasmarc_theme": "breeze-dark",
+        "wallpaper": "/usr/share/wallpapers/JewOS-Night/contents/images/1920x1080.png",
+        "wallpaper_dir": "/usr/share/wallpapers/JewOS-Night/contents/images/",
+        "icon_theme": "breeze-dark",
+        "accent": "61,160,255",
+    },
+    "light": {
+        "ru": "Светлый Израиль",
+        "title": "JewOS — Светлый Израиль",
+        "color": "JewOSLight",
+        "desktoptheme": "breeze-light",
+        "plasmarc_theme": "breeze-light",
+        "wallpaper": "/usr/share/wallpapers/JewOS-Light/contents/images/1920x1080.png",
+        "wallpaper_dir": "/usr/share/wallpapers/JewOS-Light/contents/images/",
+        "icon_theme": "breeze",
+        "accent": "0,56,184",
+    },
+}
+
+
+def run(cmd: list[str], timeout: int = 20) -> bool:
+    if not shutil.which(cmd[0]):
+        return False
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           env={**os.environ, "QT_QPA_PLATFORM": os.environ.get("QT_QPA_PLATFORM", "xcb")})
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def current_theme() -> str:
+    if MARKER.exists():
+        t = MARKER.read_text(encoding="utf-8", errors="ignore").strip().lower()
+        if t in THEMES:
+            return t
+    try:
+        text = (CONFIG / "kdeglobals").read_text(encoding="utf-8", errors="ignore")
+        if "ColorScheme=JewOSLight" in text:
+            return "light"
+    except Exception:
+        pass
+    return "night"
+
+
+def set_ini(path: Path, group: str, key: str, value: str) -> None:
+    """Tiny KDE INI updater that preserves unrelated sections/keys."""
+    lines: list[str] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        lines = []
+    out: list[str] = []
+    cur = None
+    done_sec = False
+    wrote = False
+    found_sec = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if cur == group and not wrote:
+                out.append(f"{key}={value}")
+                wrote = True
+            cur = s[1:-1]
+            if cur == group:
+                found_sec = True
+                done_sec = False
+            out.append(line)
+            continue
+        if cur == group:
+            if "=" in line and not line.lstrip().startswith("#"):
+                k = line.split("=", 1)[0].strip()
+                if k == key:
+                    if not wrote:
+                        out.append(f"{key}={value}")
+                        wrote = True
+                    continue
+        out.append(line)
+    if cur == group and not wrote:
+        out.append(f"{key}={value}")
+        wrote = True
+    if not found_sec:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(f"[{group}]")
+        out.append(f"{key}={value}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def apply(theme_key: str, quiet: bool = False) -> int:
+    theme_key = theme_key.lower()
+    if theme_key == "toggle":
+        theme_key = "light" if current_theme() == "night" else "night"
+    if theme_key not in THEMES:
+        print(f"Неизвестная тема: {theme_key}. Доступно: night, light, toggle, status", file=sys.stderr)
+        return 2
+    t = THEMES[theme_key]
+    ok_color = run(["plasma-apply-colorscheme", t["color"]])
+    ok_wall = run(["plasma-apply-wallpaperimage", t["wallpaper"]])
+    ok_dt = run(["plasma-apply-desktoptheme", t["desktoptheme"]])
+    # persist directly as well (works before/after plasmashell reacts)
+    set_ini(CONFIG / "kdeglobals", "KDE", "LookAndFeelPackage", "org.jewos.desktop")
+    set_ini(CONFIG / "kdeglobals", "General", "ColorScheme", t["color"])
+    set_ini(CONFIG / "kdeglobals", "Icons", "Theme", t["icon_theme"])
+    set_ini(CONFIG / "plasmarc", "Theme", "name", t["plasmarc_theme"])
+    set_ini(CONFIG / "kdeglobals", "General", "AccentColor", t["accent"])
+    # image wallpaper plugin + package
+    try:
+        set_ini(CONFIG / "plasma-org.kde.plasma.desktop-appletsrc", "Wallpaper", "Image", t["wallpaper"])
+    except Exception:
+        pass
+    MARKER.parent.mkdir(parents=True, exist_ok=True)
+    MARKER.write_text(theme_key + "\n", encoding="utf-8")
+    # notify welcome app / Bibi
+    try:
+        (MARKER.parent / "theme.changed").write_text(theme_key + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    if not quiet:
+        print(f"Тема: {t['ru']} ({t['color']})")
+        print(f"  цветовая схема: {'ok' if ok_color else 'через конфиг'} · обои: {'ok' if ok_wall else 'через конфиг'} · оформление: {'ok' if ok_dt else 'через конфиг'}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if argv[0] == "status":
+        k = current_theme()
+        print(f"{k}: {THEMES[k]['ru']} · ColorScheme={THEMES[k]['color']}")
+        return 0
+    return apply(argv[0])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

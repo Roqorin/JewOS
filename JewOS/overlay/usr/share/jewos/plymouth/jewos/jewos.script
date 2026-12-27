@@ -1,0 +1,78 @@
+# JewOS Plymouth theme — nightsky of Jerusalem, golden/blue star pulse and
+# five progress diamonds.  Pure "script" plugin (fscript) with no external
+# dependencies.  All positions are proportional to the framebuffer size.
+
+frame = 0;
+progress = 0.0;
+
+refresh_callback = fun () {
+    frame = frame + 1;
+    wave = Math.Abs(Math.Sin(frame * 0.075));
+    star_sprite.SetOpacity(0.58 + 0.42 * wave);
+    star_sprite.SetImage(star_image.Rotate(frame * 0.02));
+    lit = 1 + Math.Int(progress * 4.99);
+    if (lit > 5) { lit = 5; }
+    if (lit > 0) { dot0.SetImage(dot_on_image); } else { dot0.SetImage(dot_off_image); }
+    if (lit > 1) { dot1.SetImage(dot_on_image); } else { dot1.SetImage(dot_off_image); }
+    if (lit > 2) { dot2.SetImage(dot_on_image); } else { dot2.SetImage(dot_off_image); }
+    if (lit > 3) { dot3.SetImage(dot_on_image); } else { dot3.SetImage(dot_off_image); }
+    if (lit > 4) { dot4.SetImage(dot_on_image); } else { dot4.SetImage(dot_off_image); }
+    # soft breathing on the first unlit diamond
+    glow = 0.45 + 0.55 * Math.Abs(Math.Sin(frame * 0.06));
+    if (lit < 1) { dot0.SetOpacity(glow); } else { dot0.SetOpacity(1.0); }
+    if (lit < 2) { dot1.SetOpacity(glow); } else { dot1.SetOpacity(1.0); }
+    if (lit < 3) { dot2.SetOpacity(glow); } else { dot2.SetOpacity(1.0); }
+    if (lit < 4) { dot3.SetOpacity(glow); } else { dot3.SetOpacity(1.0); }
+    if (lit < 5) { dot4.SetOpacity(glow); } else { dot4.SetOpacity(1.0); }
+};
+
+progress_callback = fun (duration, new_progress) {
+    progress = new_progress;
+};
+
+Window.SetBackgroundTopColor(0.016, 0.043, 0.118);
+Window.SetBackgroundBottomColor(0.008, 0.024, 0.071);
+
+W = Math.Int(Window.GetWidth());
+H = Math.Int(Window.GetHeight());
+
+# full-screen backdrop (scaled from 1920x1080 master art)
+bg_image = Image("bg.png").Scale(W, H);
+bg_sprite = Sprite(bg_image);
+bg_sprite.SetPosition(0, 0, 0);
+
+# glowing Star of David above the wordmark
+star_size = Math.Int(H * 0.178);
+star_image = Image("star.png").Scale(star_size, star_size);
+star_sprite = Sprite(star_image);
+star_sprite.SetPosition(Math.Int(W / 2 - star_size / 2), Math.Int(H * 0.17), 10);
+
+# wordmark
+wm_w = Math.Int(W * 0.34);
+wm_h = Math.Int(wm_w * 200 / 640);
+wm_image = Image("wordmark.png").Scale(wm_w, wm_h);
+wm_sprite = Sprite(wm_image);
+wm_sprite.SetPosition(Math.Int(W / 2 - wm_w / 2), Math.Int(H * 0.385), 10);
+
+# progress diamonds
+dot_size = Math.Int(H * 0.039);
+dot_gap = Math.Int(dot_size * 0.5);
+dot_on_image = Image("dot_on.png").Scale(dot_size, dot_size);
+dot_off_image = Image("dot_off.png").Scale(dot_size, dot_size);
+dots_w = 5 * dot_size + 4 * dot_gap;
+dots_x = Math.Int(W / 2 - dots_w / 2);
+dots_y = Math.Int(H * 0.60);
+
+dot0 = Sprite(dot_off_image);
+dot0.SetPosition(dots_x, dots_y, 10);
+dot1 = Sprite(dot_off_image);
+dot1.SetPosition(dots_x + dot_size + dot_gap, dots_y, 10);
+dot2 = Sprite(dot_off_image);
+dot2.SetPosition(dots_x + 2 * (dot_size + dot_gap), dots_y, 10);
+dot3 = Sprite(dot_off_image);
+dot3.SetPosition(dots_x + 3 * (dot_size + dot_gap), dots_y, 10);
+dot4 = Sprite(dot_off_image);
+dot4.SetPosition(dots_x + 4 * (dot_size + dot_gap), dots_y, 10);
+
+Plymouth.SetRefreshFunction(refresh_callback);
+Plymouth.SetBootProgressFunction(progress_callback);

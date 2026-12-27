@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""jewos-bibi — JewOS desktop companion.
+
+A frameless, translucent PyQt6 window with Bibi the character, a speech
+bubble, drag & drop positioning and a right-click menu.  Bibi:
+
+  * never repeats the same phrase (persistent shuffle-bag, see jewos_phrases)
+  * watches /run/jewos/state.json written by jewos-sabbatd
+  * reminds about candle lighting before Shabbat (mode != off)
+  * opens Firefox ESR in kiosk mode on /usr/share/jewos/shabbat/ during
+    Shabbat / Yom Tov when mode is kiosk or strict (or during a preview)
+  * shrinks into a compact corner companion while the kiosk page is shown
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+LIB = os.environ.get("JEWOS_LIB_DIR", "/usr/share/jewos/lib")
+if os.path.isdir(LIB) and LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+import jewos_core as core  # noqa: E402
+from jewos_phrases import PhraseEngine  # noqa: E402
+
+from PyQt6.QtCore import (  # noqa: E402
+    QLockFile,
+    QPoint,
+    QProcess,
+    QProcessEnvironment,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+)
+from PyQt6.QtGui import (  # noqa: E402
+    QAction,
+    QActionGroup,
+    QColor,
+    QCursor,
+    QFont,
+    QFontDatabase,
+    QFontMetrics,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPolygon,
+    QRegion,
+)
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QWidget  # noqa: E402
+
+ASSETS = Path(os.environ.get("JEWOS_BIBI_DIR", "/usr/share/jewos/bibi"))
+CONFIG_DIR = Path.home() / ".config" / "jewos"
+POS_FILE = CONFIG_DIR / "bibi.json"
+KIOSK_URL = "file:///usr/share/jewos/shabbat/index.html"
+PROFILE_DIR = Path.home() / ".cache" / "jewos" / "firefox-kiosk"
+BIN_DIR = Path("/usr/local/bin")
+
+GOLD = "#F5D77A"
+GOLD_SOFT = "#FFE9A8"
+INK = "#F7FAFF"
+INK_DIM = "#9FB6E0"
+NAVY = "#071632"
+NAVY_CARD = "#0B1D40"
+BLUE = "#1E6BFF"
+
+MENU_QSS = f"""
+QMenu {{
+    background-color: {NAVY};
+    color: {INK};
+    border: 1px solid #24509A;
+    padding: 6px;
+    font-size: 13px;
+}}
+QMenu::item {{
+    padding: 6px 26px 6px 10px;
+    border-radius: 4px;
+    background: transparent;
+}}
+QMenu::item:selected {{
+    background-color: {BLUE};
+    color: #ffffff;
+}}
+QMenu::item:disabled {{ color: #6f86ad; }}
+QMenu::separator {{
+    height: 1px;
+    background: #1D4280;
+    margin: 5px 8px;
+}}
+QMenu::indicator {{
+    width: 10px;
+    height: 10px;
+    border-radius: 5px;
+    border: 1px solid #7AB6FF;
+    background: transparent;
+    margin-left: 6px;
+}}
+QMenu::indicator:checked {{
+    background-color: {GOLD};
+    border-color: {GOLD};
+}}
+QMenu::right-arrow {{ width: 8px; height: 8px; }}
+QMessageBox {{
+    background-color: {NAVY};
+    border: 1px solid #24509A;
+}}
+QMessageBox QLabel {{
+    color: {INK};
+    font-size: 13px;
+    background: transparent;
+}}
+QMessageBox QPushButton {{
+    background-color: #12306B;
+    color: {INK};
+    border: 1px solid #2C5AA8;
+    border-radius: 6px;
+    padding: 6px 20px;
+    font-weight: 600;
+}}
+QMessageBox QPushButton:hover {{ background-color: {BLUE}; border-color: {GOLD}; }}
+"""
+
+TEXT_FLAGS = int(Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignTop.value | Qt.TextFlag.TextWordWrap.value)
+
+
+def pick_font(pixel: int, bold: bool = False, families: tuple[str, ...] = ("Noto Sans", "DejaVu Sans")) -> QFont:
+    try:
+        available = set(QFontDatabase.families())
+    except Exception:
+        available = set()
+    fam = next((f for f in families if f in available), None)
+    f = QFont(fam, -1) if fam else QFont()
+    f.setPixelSize(pixel)
+    f.setBold(bold)
+    f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    return f
+
+
+class BibiWidget(QWidget):
+    def __init__(self, controller: "BibiApp"):
+        super().__init__(None)
+        self.ctrl = controller
+        self.setWindowTitle("Биби · JewOS")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setMouseTracking(True)
+        icon_path = ASSETS / "bibi_icon.png"
+        if icon_path.exists():
+            self.setWindowIcon(QIcon(str(icon_path)))
+
+        self.msg_font = pick_font(13)
+        self.label_font = pick_font(9, bold=True)
+        self.fm = QFontMetrics(self.msg_font)
+
+        self.text = ""
+        self.bubble_rect = QRect()
+        self.sprite_rect = QRect()
+        self.compact = False
+        self.temp_bubble = False
+        self._temp_timer = QTimer(self)
+        self._temp_timer.setSingleShot(True)
+        self._temp_timer.timeout.connect(self._hide_temp_bubble)
+        self._temp_seconds = 9
+
+        self._sprites_normal: dict[str, QPixmap] = {}
+        self._sprites_compact: dict[str, QPixmap] = {}
+        self._load_sprites()
+
+        self.blink_until = 0.0
+        self.happy_until = 0.0
+        self._pressed = False
+        self._dragging = False
+        self._press_global = QPoint()
+        self._drag_offset = QPoint()
+        self._normal_pos: QPoint | None = None
+        self._normal_size: QSize | None = None
+        self._text_h = 18
+        self._laid_out = False
+        self._schedule_blink()
+
+    # ---------------------------------------------------------------- sprites
+    def _load_sprites(self) -> None:
+        for key, width in (("normal", 220), ("compact", 152)):
+            target = self._sprites_normal if key == "normal" else self._sprites_compact
+            for name in ("bibi_normal", "bibi_blink", "bibi_happy"):
+                pm = QPixmap(str(ASSETS / f"{name}.png"))
+                if not pm.isNull():
+                    pm = pm.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
+                target[name.replace("bibi_", "")] = pm
+
+    def _pixmap(self) -> QPixmap:
+        pool = self._sprites_compact if self.compact else self._sprites_normal
+        now = time.monotonic()
+        if now < self.blink_until:
+            key = "blink"
+        elif now < self.happy_until:
+            key = "happy"
+        else:
+            key = "normal"
+        pm = pool.get(key)
+        if pm is None or pm.isNull():
+            pm = pool.get("normal", QPixmap())
+        return pm
+
+    def _schedule_blink(self) -> None:
+        QTimer.singleShot(random.randint(2800, 6500), self._do_blink)
+
+    def _do_blink(self) -> None:
+        self.blink_until = time.monotonic() + 0.14
+        self.update()
+        QTimer.singleShot(150, self._end_blink)
+        self._schedule_blink()
+
+    def _end_blink(self) -> None:
+        self.blink_until = 0.0
+        self.update()
+
+    # -------------------------------------------------------------- geometry
+    def _bubble_height(self) -> int:
+        text = self.text or " "
+        br = self.fm.boundingRect(
+            QRect(0, 0, 336 - 36, 10000),
+            TEXT_FLAGS,
+            text,
+        )
+        self._text_h = max(self.fm.height() + 2, br.height() + 2)
+        return 12 + 12 + 5 + self._text_h + 13
+
+    def _relayout(self, anchor: str = "bottom_center", move: bool = True) -> None:
+        had_geo = self._laid_out and self.isVisible()
+        old = self.geometry()
+        show_bubble = (not self.compact) or self.temp_bubble
+        if self.compact:
+            sw = 152
+            sh = int(round(sw * 760 / 640))
+            win_w = 360 if show_bubble else 180
+            if show_bubble:
+                bh = self._bubble_height()
+                self.bubble_rect = QRect((win_w - 336) // 2, 8, 336, bh)
+                sprite_top = self.bubble_rect.bottom() + 13
+            else:
+                self.bubble_rect = QRect()
+                sprite_top = 3
+            win_h = sprite_top + sh + 3
+            sx = (win_w - sw) // 2
+            self.sprite_rect = QRect(sx, sprite_top, sw, sh)
+        else:
+            sw = 220
+            sh = int(round(sw * 760 / 640))
+            win_w = 360
+            bh = self._bubble_height()
+            self.bubble_rect = QRect((win_w - 336) // 2, 8, 336, bh)
+            sprite_top = self.bubble_rect.bottom() + 13
+            win_h = sprite_top + sh + 4
+            sx = (win_w - sw) // 2
+            self.sprite_rect = QRect(sx, sprite_top, sw, sh)
+
+        self.setFixedSize(win_w, win_h)
+        if move and had_geo:
+            if anchor == "bottom_right":
+                x = old.right() - win_w + 1
+                y = old.bottom() - win_h + 1
+            else:
+                x = old.center().x() - win_w // 2
+                y = old.bottom() - win_h + 1
+            self.move(x, y)
+        self._laid_out = True
+        self._update_mask()
+        self.update()
+
+    def _update_mask(self) -> None:
+        if not self.bubble_rect.isValid() or self.bubble_rect.isEmpty():
+            region = QRegion(self.sprite_rect.adjusted(16, 8, -16, 0))
+        else:
+            br = self.bubble_rect
+            region = QRegion(br.adjusted(-1, -1, 1, 1))
+            cx = br.center().x()
+            tail = QPolygon([
+                QPoint(cx - 13, br.bottom() - 2),
+                QPoint(cx + 13, br.bottom() - 2),
+                QPoint(cx, br.bottom() + 13),
+            ])
+            region = region.united(QRegion(tail))
+            region = region.united(QRegion(self.sprite_rect.adjusted(16, 8, -16, 0)))
+        self.setMask(region)
+
+    def default_pos(self, w: int | None = None, h: int | None = None) -> QPoint:
+        screen = QApplication.primaryScreen()
+        geo = screen.geometry() if screen else QRect(0, 0, 1366, 768)
+        w = w or self.width()
+        h = h or self.height()
+        x = geo.right() - 16 - w + 1
+        y = geo.bottom() - 58 - h + 1  # above the 44px Plasma panel
+        return QPoint(max(geo.left(), x), max(geo.top(), y))
+
+    def compact_pos(self) -> QPoint:
+        screen = QApplication.primaryScreen()
+        geo = screen.geometry() if screen else QRect(0, 0, 1366, 768)
+        w = self.width()
+        h = self.height()
+        # bottom-right, clear of the kiosk page footer and countdown card
+        x = geo.right() - 16 - w + 1
+        y = geo.bottom() - 46 - h + 1
+        return QPoint(max(geo.left(), x), max(geo.top(), y))
+
+    # ---------------------------------------------------------------- content
+    def set_message(self, text: str, happy: bool = True) -> None:
+        self.text = text
+        if happy:
+            self.happy_until = time.monotonic() + 1.8
+            QTimer.singleShot(1900, self.update)
+        self._relayout(anchor="bottom_center")
+
+    def show_compact_bubble(self, text: str, seconds: int = 9) -> None:
+        self.text = text
+        self.temp_bubble = True
+        self.happy_until = time.monotonic() + 1.8
+        self._temp_seconds = max(2, int(seconds))
+        self._relayout(anchor="bottom_right")
+        self._temp_timer.start(self._temp_seconds * 1000)
+
+    def _hide_temp_bubble(self) -> None:
+        if not self.temp_bubble:
+            return
+        self.temp_bubble = False
+        self._relayout(anchor="bottom_right")
+
+    def enter_compact(self) -> None:
+        if self.compact:
+            return
+        if self._normal_pos is None:
+            self._normal_pos = self.pos()
+            self._normal_size = self.size()
+        self.compact = True
+        self.temp_bubble = False
+        self._temp_timer.stop()
+        self._relayout(anchor="bottom_right", move=False)
+        self.move(self.compact_pos())
+        self.update()
+
+    def leave_compact(self) -> None:
+        if not self.compact:
+            return
+        self.compact = False
+        self.temp_bubble = False
+        self._temp_timer.stop()
+        self._relayout(anchor="bottom_center", move=False)
+        if self._normal_pos is not None:
+            screen = QApplication.primaryScreen()
+            geo = screen.geometry() if screen else QRect(0, 0, 1366, 768)
+            x = min(max(self._normal_pos.x(), geo.left()), geo.right() - self.width() + 1)
+            y = min(max(self._normal_pos.y(), geo.top()), geo.bottom() - self.height() + 1)
+            self.move(x, y)
+        else:
+            self.move(self.default_pos())
+        self._normal_pos = None
+        self.update()
+
+    def bring_to_front(self) -> None:
+        if not self.isVisible():
+            return
+        self.raise_()
+        self.update()
+
+    # ---------------------------------------------------------------- painting
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.TextAntialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+        )
+        br = self.bubble_rect
+        if br.isValid() and not br.isEmpty():
+            cx = br.center().x()
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(br), 16, 16)
+            tail = QPainterPath()
+            tail.moveTo(cx - 12, br.bottom() - 2)
+            tail.lineTo(cx, br.bottom() + 13)
+            tail.lineTo(cx + 12, br.bottom() - 2)
+            tail.closeSubpath()
+            path = path.united(tail)
+
+            # soft drop shadow
+            p.save()
+            p.translate(0, 3)
+            p.fillPath(path, QColor(0, 0, 0, 105))
+            p.restore()
+
+            grad = QLinearGradient(0, br.top(), 0, br.bottom())
+            grad.setColorAt(0.0, QColor(16, 42, 92, 248))
+            grad.setColorAt(1.0, QColor(7, 22, 50, 248))
+            p.fillPath(path, grad)
+            p.setPen(QPen(QColor(245, 215, 122, 205), 1.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+
+            # tiny header: БИБИ ... JEWOS
+            p.setFont(self.label_font)
+            p.setPen(QColor(GOLD))
+            p.drawText(QRect(br.x() + 18, br.y() + 11, 120, 13),
+                       int(Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value), "БИБИ")
+            p.setPen(QColor(169, 189, 226, 190))
+            p.drawText(QRect(br.right() - 18 - 90, br.y() + 11, 90, 13),
+                       int(Qt.AlignmentFlag.AlignRight.value | Qt.AlignmentFlag.AlignVCenter.value), "JEWOS")
+
+            # message
+            p.setFont(self.msg_font)
+            p.setPen(QColor(INK))
+            p.drawText(
+                QRectF(br.x() + 18, br.y() + 29, br.width() - 36, self._text_h + 2),
+                TEXT_FLAGS,
+                self.text,
+            )
+
+        pm = self._pixmap()
+        if not pm.isNull():
+            p.drawPixmap(self.sprite_rect.topLeft(), pm)
+        p.end()
+
+    # ---------------------------------------------------------------- mouse
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self._dragging = False
+            self._press_global = e.globalPosition().toPoint()
+            self._drag_offset = self._press_global - self.frameGeometry().topLeft()
+            e.accept()
+        elif e.button() == Qt.MouseButton.RightButton:
+            self.ctrl.show_menu(e.globalPosition().toPoint())
+            e.accept()
+        else:
+            super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        if self._pressed and (e.buttons() & Qt.MouseButton.LeftButton):
+            gp = e.globalPosition().toPoint()
+            if not self._dragging:
+                if (gp - self._press_global).manhattanLength() >= QApplication.startDragDistance():
+                    self._dragging = True
+            if self._dragging:
+                self.move(gp - self._drag_offset)
+            e.accept()
+        else:
+            super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:  # noqa: N802
+        if e.button() == Qt.MouseButton.LeftButton and self._pressed:
+            was_drag = self._dragging
+            self._pressed = False
+            self._dragging = False
+            if was_drag:
+                self.ctrl.save_position(self.pos())
+            else:
+                self.ctrl.on_bubble_clicked()
+            e.accept()
+        else:
+            super().mouseReleaseEvent(e)
+
+
+class BibiApp:
+    def __init__(self, qapp: QApplication):
+        self.qapp = qapp
+        self.engine = PhraseEngine()
+        self.widget = BibiWidget(self)
+        self.state: dict = {}
+        self.prev: dict = {}
+        self.first_poll_done = False
+        self._last_erev_reminder = 0.0
+        self._holiday_shown_date: str | None = None
+        self._menu_open = False
+
+        # kiosk state
+        self.kiosk_proc: QProcess | None = None
+        self._kiosk_suppressed = False
+        self._last_kiosk_launch = 0.0
+        self._killing = False
+        self._eff_kiosk = False
+
+        self._load_position()
+        self._place_initial()
+
+        self.poll_timer = QTimer(self.widget)
+        self.poll_timer.setInterval(1200)
+        self.poll_timer.timeout.connect(self.poll)
+        self.poll_timer.start()
+
+        self.idle_timer = QTimer(self.widget)
+        self.idle_timer.setInterval(24000)
+        self.idle_timer.timeout.connect(self.idle_tick)
+        self.idle_timer.start()
+
+        QTimer.singleShot(300, self.poll)
+
+    # ------------------------------------------------------------- position io
+    def _load_position(self) -> None:
+        try:
+            data = json.loads(POS_FILE.read_text(encoding="utf-8"))
+            x, y = int(data["x"]), int(data["y"])
+            self._saved_pos: QPoint | None = QPoint(x, y)
+        except Exception:
+            self._saved_pos = None
+
+    def _place_initial(self) -> None:
+        self.widget.set_message("Шалом! Я Биби…", happy=False)
+        if self._saved_pos is not None:
+            screen = QApplication.primaryScreen()
+            geo = screen.geometry() if screen else QRect(0, 0, 1366, 768)
+            x = min(max(self._saved_pos.x(), geo.left() - 40), geo.right() - 80)
+            y = min(max(self._saved_pos.y(), geo.top()), geo.bottom() - 120)
+            self.widget.move(x, y)
+        else:
+            self.widget.move(self.widget.default_pos())
+        self.widget.show()
+
+    def save_position(self, pos: QPoint) -> None:
+        if self.widget.compact:
+            return
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = POS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"x": pos.x(), "y": pos.y()}), encoding="utf-8")
+            os.replace(tmp, POS_FILE)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------- state logic
+    def _read_state(self) -> dict:
+        s = core.read_state()
+        if not s:
+            try:
+                s = core.build_state()
+            except Exception:
+                s = {
+                    "ok": True, "active": False, "phase": "weekday", "mode": core.load_config().get("mode", "kiosk"),
+                    "preview": False, "date": "", "hebrew": {}, "city": {"key": "jerusalem", "ru": "Иерусалим"},
+                    "next": None, "candle_time": None, "shabbat": {}, "holidays_today": [],
+                }
+        return s
+
+    def _active_context(self, s: dict) -> str:
+        return "yomtov" if s.get("phase") == "yomtov" else "shabbat"
+
+    def _holiday_today(self, s: dict) -> dict | None:
+        for e in (s.get("holidays_today") or []):
+            if e.get("kind") in ("chag", "fast", "minor", "modern"):
+                return e
+        return None
+
+    def _candle_text(self) -> str:
+        s = self.state
+        nxt = s.get("next") or {}
+        return (s.get("candle_time") or nxt.get("start_time") or "—")
+
+    def _format_phrase(self, text: str) -> str:
+        s = self.state
+        hour = self._candle_text()
+        city = ((s.get("city") or {}).get("ru") or "")
+        text = text.replace("{candle}", hour).replace("{city}", city)
+        text = text.replace("{}", "друг")
+        return text
+
+    def _next_text(self, ctx: str) -> str:
+        return self._format_phrase(self.engine.next(ctx))
+
+    def phrase_context(self) -> str:
+        s = self.state or {}
+        mode = s.get("mode", "kiosk")
+        active = bool(s.get("active"))
+        preview = bool(s.get("preview"))
+        if mode == "off" and not preview:
+            return "idle"
+        if active:
+            return self._active_context(s)
+        if s.get("phase") == "erev":
+            return "erev"
+        hol = self._holiday_today(s)
+        if hol and self._holiday_shown_date != s.get("date"):
+            return "holiday"
+        return "idle"
+
+    def _say(self, ctx: str, compact_seconds: int = 9) -> None:
+        text = self._next_text(ctx)
+        if self.widget.compact:
+            self.widget.show_compact_bubble(text, compact_seconds)
+        else:
+            self.widget.set_message(text)
+
+    def on_bubble_clicked(self) -> None:
+        ctx = self.phrase_context()
+        if ctx == "holiday":
+            self._holiday_shown_date = self.state.get("date")
+        if self.widget.compact:
+            # clicking compact Bibi pops the phrase bubble for a while
+            self._say("kiosk" if self._eff_kiosk and ctx in ("shabbat", "yomtov") else ctx, 10)
+        else:
+            self._say(ctx)
+
+    def idle_tick(self) -> None:
+        if self.widget._dragging or self._menu_open or self._menu_open:
+            return
+        if self.widget.compact and not self.widget.temp_bubble:
+            return
+        s = self.state or {}
+        mode = s.get("mode", "kiosk")
+        if s.get("active") and mode != "off":
+            return  # don't chatter away during Shabbat; state changes speak instead
+        ctx = self.phrase_context()
+        if ctx == "holiday":
+            self._holiday_shown_date = s.get("date")
+        if self.widget.compact:
+            return
+        self._say(ctx)
+
+    def poll(self) -> None:
+        try:
+            s = self._read_state()
+        except Exception:
+            return
+        self.state = s
+        mode = s.get("mode", "kiosk")
+        active = bool(s.get("active"))
+        phase = s.get("phase", "weekday")
+        preview = bool(s.get("preview"))
+        date = s.get("date", "")
+        eff_shabbat = active and (mode != "off" or preview)
+        eff_kiosk = active and (mode in ("kiosk", "strict") or preview)
+        self._eff_kiosk = eff_kiosk
+        browser_ok = self._browser_available()
+
+        if not eff_kiosk:
+            self._kiosk_suppressed = False
+
+        # ---- kiosk lifecycle
+        if eff_kiosk and browser_ok and not self._kiosk_suppressed:
+            if not self.widget.compact:
+                self.widget.enter_compact()
+            self._ensure_kiosk()
+        else:
+            self._stop_kiosk()
+            if self.widget.compact and (not eff_kiosk or self._kiosk_suppressed or not browser_ok):
+                self.widget.leave_compact()
+
+        # ---- phrase transitions
+        if not self.first_poll_done:
+            self.first_poll_done = True
+            if eff_kiosk and browser_ok and not self._kiosk_suppressed:
+                self._say(self._active_context(s), 9)
+            elif eff_shabbat:
+                self._say(self._active_context(s))
+            elif phase == "erev" and mode != "off":
+                self._say("erev")
+                self._last_erev_reminder = time.monotonic()
+            elif self._holiday_today(s) and mode != "off":
+                self._say("holiday")
+                self._holiday_shown_date = date
+            else:
+                self._say("welcome")
+            self.prev = {"eff_shabbat": eff_shabbat, "eff_kiosk": eff_kiosk, "mode": mode,
+                         "active": active, "phase": phase, "date": date, "preview": preview}
+            return
+
+        p = self.prev
+        prev_kiosk = p.get("eff_kiosk", False)
+        prev_shabbat = p.get("eff_shabbat", False)
+        prev_mode = p.get("mode", "kiosk")
+        prev_phase = p.get("phase", "weekday")
+        prev_date = p.get("date", "")
+
+        if eff_kiosk and not prev_kiosk:
+            if prev_shabbat or self.widget.compact:
+                self._say("kiosk", 9)
+            else:
+                self._say(self._active_context(s), 9)
+        elif prev_kiosk and not eff_kiosk:
+            if active and mode != "off":
+                self._say(self._active_context(s))
+            elif not active and mode != "off" and not preview:
+                self._say("motzei")
+            elif mode == "off" and active:
+                self._say("welcome")
+            else:
+                self._say("idle")
+        elif eff_shabbat and not prev_shabbat:
+            self._say(self._active_context(s))
+        elif not eff_shabbat and prev_shabbat:
+            if not active and mode != "off" and not preview:
+                self._say("motzei")
+            elif mode == "off" and active:
+                self._say("welcome")
+        elif phase == "erev" and prev_phase != "erev" and mode != "off":
+            self._say("erev")
+            self._last_erev_reminder = time.monotonic()
+        elif phase == "erev" and mode != "off" and not eff_shabbat and not eff_kiosk:
+            if time.monotonic() - self._last_erev_reminder > 18 * 60:
+                self._say("remind")
+                self._last_erev_reminder = time.monotonic()
+        elif not active and not widget_is_compact(self) and date and date != prev_date:
+            if self._holiday_today(s) and (mode != "off" or True):
+                self._say("holiday")
+                self._holiday_shown_date = date
+
+        if mode != prev_mode and not eff_shabbat and not eff_kiosk and not active:
+            self._say("settings")
+
+        self.prev = {"eff_shabbat": eff_shabbat, "eff_kiosk": eff_kiosk, "mode": mode,
+                     "active": active, "phase": phase, "date": date, "preview": preview}
+
+    # ------------------------------------------------------------------ kiosk
+    def _browser_available(self) -> bool:
+        return bool(self._browser_path())
+
+    def _browser_path(self) -> str | None:
+        override = os.environ.get("JEWOS_BROWSER")
+        if override:
+            return override
+        for name in ("firefox-esr", "firefox"):
+            p = shutil.which(name)
+            if p:
+                return p
+        for p in ("/usr/bin/firefox-esr", "/usr/bin/firefox"):
+            if os.path.exists(p):
+                return p
+        return None
+
+    def _prepare_profile(self) -> Path:
+        try:
+            PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            prefs = "\n".join([
+                'user_pref("browser.shell.checkDefaultBrowser", false);',
+                'user_pref("browser.aboutwelcome.enabled", false);',
+                'user_pref("browser.startup.homepage_override.mstone", "ignore");',
+                'user_pref("browser.startup.page", 0);',
+                'user_pref("browser.sessionstore.resume_from_crash", false);',
+                'user_pref("browser.sessionstore.max_resumed_crashes", 0);',
+                'user_pref("browser.sessionstore.max_tabs_undo", 0);',
+                'user_pref("toolkit.telemetry.enabled", false);',
+                'user_pref("datareporting.policy.dataSubmissionEnabled", false);',
+                'user_pref("app.update.enabled", false);',
+                'user_pref("browser.fullscreen.autohide", true);',
+                'user_pref("browser.fullscreen.animate", false);',
+                'user_pref("browser.tabs.warnOnClose", false);',
+                'user_pref("browser.warnOnQuit", false);',
+                'user_pref("privacy.userContext.enabled", false);',
+                'user_pref("browser.laterrun.enabled", false);',
+                'user_pref("browser.disableResetPrompt", true);',
+                'user_pref("browser.uitour.enabled", false);',
+                'user_pref("extensions.pocket.enabled", false);',
+                'user_pref("browser.newtabpage.enabled", false);',
+                'user_pref("browser.startup.couldRestoreSession.count", 0);',
+            ]) + "\n"
+            (PROFILE_DIR / "user.js").write_text(prefs, encoding="utf-8")
+        except Exception:
+            pass
+        return PROFILE_DIR
+
+    def _ensure_kiosk(self) -> None:
+        if not self._browser_available():
+            return
+        if self.kiosk_proc is not None and self.kiosk_proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        now = time.monotonic()
+        if now - self._last_kiosk_launch < 6.0:
+            return
+        self._launch_kiosk()
+
+    def _launch_kiosk(self) -> None:
+        browser = self._browser_path()
+        if not browser:
+            return
+        profile = self._prepare_profile()
+        proc = QProcess(self.widget)
+        proc.setProgram(browser)
+        proc.setArguments(["--profile", str(profile), "--no-remote", "--kiosk", KIOSK_URL])
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("MOZ_CRASHREPORTER_DISABLE", "1")
+        env.insert("MOZ_DISABLE_CONTENT_SANDBOX", "0")
+        env.insert("MOZ_LEGACY_USER_PROFILE", "1")
+        proc.setProcessEnvironment(env)
+        proc.finished.connect(self._kiosk_finished)
+        proc.errorOccurred.connect(self._kiosk_error)
+        self.kiosk_proc = proc
+        self._last_kiosk_launch = time.monotonic()
+        self._killing = False
+        proc.start()
+        print("jewos-bibi: kiosk launched:", browser, KIOSK_URL, flush=True)
+        for delay in (2200, 5000, 9000, 15000, 25000):
+            QTimer.singleShot(delay, self.widget.bring_to_front)
+
+    def _kiosk_finished(self, exit_code: int, exit_status) -> None:
+        rc = exit_code
+        print(f"jewos-bibi: kiosk exited (code={rc})", flush=True)
+        self._last_kiosk_launch = time.monotonic() - 2.0  # allow quick relaunch on crash
+
+    def _kiosk_error(self, error) -> None:
+        print(f"jewos-bibi: kiosk process error: {error}", flush=True)
+
+    def _kiosk_running(self) -> bool:
+        return self.kiosk_proc is not None and self.kiosk_proc.state() != QProcess.ProcessState.NotRunning
+
+    def _stop_kiosk(self) -> None:
+        if not self._kiosk_running():
+            return
+        self._killing = True
+        try:
+            self.kiosk_proc.terminate()
+        except Exception:
+            pass
+        proc = self.kiosk_proc
+
+        def force_kill():
+            try:
+                if proc.state() != QProcess.ProcessState.NotRunning:
+                    proc.kill()
+            except Exception:
+                pass
+
+        QTimer.singleShot(3500, force_kill)
+
+    def close_kiosk_manual(self) -> None:
+        self._kiosk_suppressed = True
+        self._stop_kiosk()
+        if self.widget.compact:
+            self.widget.leave_compact()
+        self._say(self._active_context(self.state) if self.state.get("active") else "idle")
+
+    # ------------------------------------------------------------------ menu
+    def _run(self, cmd: list[str], timeout: int = 25) -> tuple[int, str, str]:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            return r.returncode, r.stdout or "", r.stderr or ""
+        except Exception as e:
+            return 1, "", str(e)
+
+    def show_menu(self, global_pos: QPoint) -> None:
+        self._menu_open = True
+        try:
+            self._build_and_exec_menu(global_pos)
+        finally:
+            self._menu_open = False
+
+    def _build_and_exec_menu(self, global_pos: QPoint) -> None:
+        s = self.state or {}
+        mode = s.get("mode", core.load_config().get("mode", "kiosk"))
+        menu = QMenu(self.widget)
+        menu.setStyleSheet(MENU_QSS)
+
+        act = menu.addAction("Открыть JewOS Welcome")
+        act.triggered.connect(self.open_welcome)
+        menu.addSeparator()
+
+        theme_name = self._current_theme_name()
+        act = menu.addAction(f"Тема: {theme_name} → переключить")
+        act.triggered.connect(self.toggle_theme)
+
+        mode_menu = menu.addMenu("Режим Шаббата")
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        labels = [
+            ("off", "Выключен"),
+            ("remind", "Напоминать о свечах"),
+            ("kiosk", "Киоск Шаббата"),
+            ("strict", "Строгий (блокировка сети)"),
+        ]
+        for key, label in labels:
+            a = QAction(label, menu)
+            a.setCheckable(True)
+            a.setChecked(mode == key)
+            a.triggered.connect(lambda checked=False, k=key: self.set_mode(k))
+            group.addAction(a)
+            mode_menu.addAction(a)
+
+        act = menu.addAction("Еврейский календарь…")
+        act.triggered.connect(self.show_calendar)
+
+        if self._kiosk_running() and not self._kiosk_suppressed:
+            act = menu.addAction("Закрыть киоск Шаббата")
+            act.triggered.connect(self.close_kiosk_manual)
+
+        menu.addSeparator()
+        act = menu.addAction("Скрыть Биби до конца сеанса")
+        act.triggered.connect(self.qapp.quit)
+        act = menu.addAction("О JewOS…")
+        act.triggered.connect(self.show_about)
+
+        menu.exec(global_pos)
+
+    def _current_theme_name(self) -> str:
+        try:
+            t = (CONFIG_DIR / "theme").read_text(encoding="utf-8").strip().lower()
+        except Exception:
+            t = "night"
+        return "Светлый Израиль" if t == "light" else "Ночной Израиль"
+
+    def _announce(self, text: str, seconds: int = 9) -> None:
+        if self.widget.compact:
+            self.widget.show_compact_bubble(text, seconds)
+        else:
+            self.widget.set_message(text)
+
+    def open_welcome(self) -> None:
+        exe = str(BIN_DIR / "jewos-welcome")
+        try:
+            subprocess.Popen([exe], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            self._announce(f"Не удалось открыть Welcome: {e}")
+
+    def toggle_theme(self) -> None:
+        rc, out, err = self._run([str(BIN_DIR / "jewos-theme"), "toggle"])
+        if rc != 0:
+            self._announce("Не удалось переключить тему :( " + (err.strip() or out.strip()))
+            return
+        self._say("settings")
+
+    def set_mode(self, key: str) -> None:
+        rc, out, err = self._run([str(BIN_DIR / "jewos-sabbat"), "mode", key])
+        if rc != 0:
+            self._announce("Не удалось сменить режим Шаббата: " + (err.strip() or out.strip()), 12)
+            return
+        self._say("settings")
+        QTimer.singleShot(1800, self.poll)
+        QTimer.singleShot(3500, self.poll)
+
+    def show_calendar(self) -> None:
+        rc, out, err = self._run([str(BIN_DIR / "jewos-hebrew"), "--text"], timeout=20)
+        if rc != 0:
+            out = "Не удалось получить еврейский календарь:\n" + (err or out)
+        QMessageBox.information(self.widget, "Еврейский календарь JewOS", out)
+
+    def show_about(self) -> None:
+        QMessageBox.information(
+            self.widget,
+            "О JewOS",
+            "JewOS 1.0 «Ночной Израиль»\n"
+            "Debian 13.8 Trixie · KDE Plasma 6 · Python 3.13 · PyQt6\n\n"
+            "Биби — твой компаньон: еврейский календарь, времена свечей,\n"
+            "режимы Шаббата, киоск и строгая блокировка сети.\n\n"
+            "Биби никогда не повторяет одну и ту же фразу: у каждого\n"
+            "контекста своя перемешанная «сумка» фраз, которая\n"
+            "сохраняется между перезапусками.",
+        )
+
+    # --------------------------------------------------------------- shutdown
+    def shutdown(self) -> None:
+        if not self.widget.compact:
+            self.save_position(self.widget.pos())
+        try:
+            if self._kiosk_running():
+                self.kiosk_proc.terminate()
+                if not self.kiosk_proc.waitForFinished(1500):
+                    self.kiosk_proc.kill()
+        except Exception:
+            pass
+
+
+def widget_is_compact(app: BibiApp) -> bool:
+    return bool(getattr(app.widget, "compact", False))
+
+
+def main() -> int:
+    # single instance
+    lock_path = os.path.join(tempfile.gettempdir(), f"jewos-bibi-{os.getuid() if hasattr(os, 'getuid') else 0}.lock")
+    lock = QLockFile(lock_path)
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        print("jewos-bibi: already running", file=sys.stderr)
+        return 0
+
+    QApplication.setApplicationName("JewOS Bibi")
+    QApplication.setOrganizationName("JewOS")
+    QApplication.setDesktopFileName("jewos-bibi")
+    qapp = QApplication(sys.argv)
+    qapp.setQuitOnLastWindowClosed(False)
+    qapp.setStyleSheet(MENU_QSS + "\nQToolTip { background-color: #071632; color: #F7FAFF; border: 1px solid #24509A; padding: 4px; }\n")
+    # default app font: clean Cyrillic + Hebrew fallback
+    app_font = pick_font(13)
+    qapp.setFont(app_font)
+
+    app = BibiApp(qapp)
+    qapp.aboutToQuit.connect(app.shutdown)
+
+    def _sig(*_args):
+        qapp.quit()
+
+    try:
+        signal.signal(signal.SIGINT, _sig)
+        signal.signal(signal.SIGTERM, _sig)
+        # let Python run periodically so signals are delivered
+        pulse = QTimer()
+        pulse.timeout.connect(lambda: None)
+        pulse.start(400)
+    except Exception:
+        pass
+
+    print("jewos-bibi: started", flush=True)
+    rc = qapp.exec()
+    try:
+        lock.unlock()
+    except Exception:
+        pass
+    return int(rc)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,17 @@
+[Unit]
+Description=JewOS Shabbat & holiday state daemon
+Documentation=file:/usr/share/jewos/shabbat/index.html
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=display-manager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/jewos-sabbatd
+Restart=always
+RestartSec=2
+StartLimitIntervalSec=0
+KillMode=process
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

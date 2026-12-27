@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""jewos-sabbatd — root daemon computing Shabbat / Yom Tov state.
+
+Writes:
+  /run/jewos/state.json                  (used by Bibi, Welcome, CLI)
+  /usr/share/jewos/shabbat/state.js      (window.JEWOS_STATE = {...}; kiosk)
+
+In strict mode while Shabbat / Yom Tov is active it installs an nftables
+table `inet jewos` that blocks all non-loopback traffic and removes it as
+soon as Shabbat ends (or the mode changes).
+"""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+
+LIB = "/usr/share/jewos/lib"
+if os.path.isdir(LIB) and LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+import jewos_core as core  # noqa: E402
+
+RUN_DIR = core.RUN_DIR
+TABLE = "jewos"
+NFT_CONF_PID = RUN_DIR / "nft.pid"
+_stop = False
+
+
+def log(msg: str) -> None:
+    print(f"jewos-sabbatd: {msg}", flush=True)
+
+
+def _on_signal(signum, frame):
+    global _stop
+    _stop = True
+
+
+def _nft(*args: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["/usr/sbin/nft", *args], capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        try:
+            return subprocess.run(["nft", *args], capture_output=True, text=True, timeout=10)
+        except Exception as e:
+            log(f"nft unavailable: {e}")
+            return None
+    except Exception as e:
+        log(f"nft error: {e}")
+        return None
+
+
+def _table_exists() -> bool:
+    r = _nft("list", "table", "inet", TABLE)
+    return bool(r and r.returncode == 0 and "table inet" in (r.stdout or ""))
+
+
+def _apply_nft(enable: bool, currently: bool) -> bool:
+    """Idempotently enable/disable the strict-Shabbat network block."""
+    if enable:
+        if currently and _table_exists():
+            return True
+        ruleset = (
+            f"table inet {TABLE} {{\n"
+            "  chain output {\n"
+            "    type filter hook output priority 0; policy accept;\n"
+            '    oifname != "lo" drop\n'
+            "  }\n"
+            "}\n"
+        )
+        try:
+            RUN_DIR.mkdir(parents=True, exist_ok=True)
+            p = RUN_DIR / "jewos.nft"
+            p.write_text(ruleset, encoding="utf-8")
+            _nft("delete", "table", "inet", TABLE)
+            r = _nft("-f", str(p))
+        except Exception as e:
+            log(f"cannot write nft ruleset: {e}")
+            return currently
+        if r and r.returncode == 0:
+            log("strict Shabbat: network blocked (nft table inet jewos)")
+            return True
+        log(f"failed to apply nft rules: {(r.stderr if r else 'no nft').strip()}")
+        return currently
+    else:
+        if not currently and not _table_exists():
+            return False
+        r = _nft("delete", "table", "inet", TABLE)
+        if r and r.returncode == 0:
+            log("strict Shabbat ended: network unblocked")
+        return False
+
+
+def _preview() -> dict | None:
+    pv = core.read_preview()
+    if not pv:
+        return None
+    until = pv.get("expires_ts")
+    if until is not None:
+        try:
+            if time.time() > float(until):
+                try:
+                    (RUN_DIR / "preview.json").unlink()
+                except OSError:
+                    pass
+                log("preview expired")
+                return None
+        except Exception:
+            pass
+    return pv
+
+
+def one_tick(net_state: bool) -> bool:
+    cfg = core.load_config()
+    pv = _preview()
+    state = core.build_state(cfg=cfg, preview=pv)
+    want_block = bool(cfg.get("mode") == "strict" and state.get("active"))
+    net_state = _apply_nft(want_block, net_state)
+    state["network_blocked"] = net_state
+    core.write_state(state, write_js=True)
+    return net_state
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    try:
+        os.umask(0o022)
+    except Exception:
+        pass
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    log(f"started (mode={core.load_config().get('mode')})")
+    net_state = False
+    last_err = None
+    while not _stop:
+        t0 = time.monotonic()
+        try:
+            net_state = one_tick(net_state)
+            last_err = None
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            if msg != last_err:
+                log(f"tick failed: {msg}")
+                traceback.print_exc()
+                last_err = msg
+        # write at most every 2 s, but keep the countdown current
+        elapsed = time.monotonic() - t0
+        for _ in range(20):
+            if _stop or elapsed >= 2.0:
+                break
+            time.sleep(0.1)
+            elapsed += 0.1
+    try:
+        if net_state:
+            _apply_nft(False, True)
+    except Exception:
+        pass
+    log("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

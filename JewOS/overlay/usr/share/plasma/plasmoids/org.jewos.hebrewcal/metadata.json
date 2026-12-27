@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "JewOS Project"
+            }
+        ],
+        "Category": "Date and Time",
+        "Description": "Еврейский календарь, праздники и время Шаббата",
+        "Description[en]": "Hebrew calendar, holidays and Shabbat times",
+        "Description[he]": "לוח עברי, חגים וזמני שבת",
+        "Icon": "x-office-calendar",
+        "Id": "org.jewos.hebrewcal",
+        "License": "GPL-2.0+",
+        "Name": "Еврейский календарь",
+        "Name[en]": "Hebrew Calendar",
+        "Name[he]": "לוח עברי",
+        "Version": "1.0",
+        "Website": "https://www.debian.org/"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

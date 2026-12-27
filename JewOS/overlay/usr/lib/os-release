@@ -1,0 +1,11 @@
+PRETTY_NAME="JewOS 1.0 (Debian 13.8 «Trixie»)"
+NAME="JewOS"
+VERSION_ID="1.0"
+VERSION="1.0 (Trixie)"
+VERSION_CODENAME=trixie
+ID=jewos
+ID_LIKE=debian
+HOME_URL="https://www.debian.org/"
+SUPPORT_URL="https://www.debian.org/support"
+BUG_REPORT_URL="https://bugs.debian.org/"
+DEBIAN_CODENAME=trixie

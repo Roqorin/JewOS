@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=JewOS Bibi
+Name[ru]=Биби — помощник JewOS
+Comment=Your desktop companion
+Exec=/usr/local/bin/jewos-bibi
+Icon=/usr/share/jewos/bibi/bibi_icon.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+NoDisplay=true

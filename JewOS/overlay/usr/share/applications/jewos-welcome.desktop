@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=JewOS Welcome
+Name[ru]=Добро пожаловать в JewOS
+Comment=Choose theme and Shabbat mode
+Comment[ru]=Выбор темы и режима Шаббата
+Exec=/usr/local/bin/jewos-welcome
+Icon=/usr/share/jewos/branding/jewos-icon.svg
+Terminal=false
+Categories=Settings;DesktopSettings;
+StartupNotify=false

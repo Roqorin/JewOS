@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=JewOS Hebrew Calendar
+Name[ru]=Еврейский календарь
+Comment=Hebrew calendar, holidays and Shabbat times
+Exec=/usr/local/bin/jewos-hebrew --text
+Icon=/usr/share/jewos/branding/jewos-icon.svg
+Terminal=true
+Categories=Utility;Calendar;

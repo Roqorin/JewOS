@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""jewos-sabbat — manage Shabbat / Yom Tov mode from the terminal.
+
+  jewos-sabbat status
+  jewos-sabbat mode [off|remind|kiosk|strict]
+  jewos-sabbat city [jerusalem|telaviv|haifa|beersheba|eilat|safed]
+  jewos-sabbat preview [on|off|MINUTES]
+  jewos-sabbat next
+
+Write operations re-exec themselves through `sudo -n` when not run as root.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+LIB = "/usr/share/jewos/lib"
+if os.path.isdir(LIB) and LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+import jewos_core as core  # noqa: E402
+
+MODES_RU = {
+    "off": "выключен (Шаббат не влияет на систему)",
+    "remind": "напоминать (Биби предупреждает о свечах)",
+    "kiosk": "киоск (при Шаббате открывается страница Шаббата)",
+    "strict": "строгий (киоск + блокировка сети через nftables)",
+}
+
+
+def need_root(argv: list[str]) -> None:
+    """Re-exec via passwordless sudo if we are not root."""
+    if os.geteuid() == 0:
+        return
+    os.execvp("sudo", ["sudo", "-n", sys.executable, os.path.abspath(__file__), *argv])
+
+
+def mode_active(state: dict) -> bool:
+    return bool(state.get("active")) and state.get("mode") in ("remind", "kiosk", "strict")
+
+
+def cmd_status(as_json: bool = False) -> int:
+    state = core.read_state() or core.build_state()
+    if as_json:
+        print(json.dumps(state, ensure_ascii=False, indent=1))
+        return 0
+    mode = state.get("mode", "kiosk")
+    active = state.get("active")
+    phase = state.get("phase", "weekday")
+    heb = state.get("hebrew") or {}
+    print(f"JewOS · режим Шаббата: {mode} — {MODES_RU.get(mode, mode)}")
+    print(f"Сейчас: {state.get('weekday_ru', '')}, {state.get('date_ru', '')} · {heb.get('full_ru', '')} ({heb.get('full_he', '')})")
+    print(f"Город: {state.get('city', {}).get('ru', '')}")
+    if active:
+        print(f"Статус: ДЕЙСТВУЕТ ({'Шаббат' if phase == 'shabbat' else 'Йом Тов'})")
+        print(f"  {state.get('title_ru', '')} / {state.get('title_he', '')}")
+        if state.get("holiday"):
+            print(f"  Праздник: {state['holiday'].get('name_ru')}")
+        print(f"  Свечи: {state.get('candle_time') or '—'} · Авдала: {state.get('havdalah_time') or '—'}")
+        if state.get("parasha"):
+            p = state["parasha"]
+            print(f"  Параша: {p.get('ru') or p.get('en') or ''} / {p.get('he') or ''}")
+        print(f"  {state.get('message_ru', '')}")
+    else:
+        print("Статус: Шаббат не активен")
+        print(f"  {state.get('message_ru', '')}")
+        sh = state.get("shabbat") or {}
+        if sh:
+            p = sh.get("parasha") or {}
+            print(f"  Ближайший Шаббат: {sh.get('date')} · свечи {sh.get('candle_time')} · Авдала {sh.get('havdalah_time')}")
+            if p:
+                print(f"  Параша: {p.get('ru') or p.get('en') or ''} / {p.get('he') or ''}")
+    if state.get("preview"):
+        print("  (включён режим предпросмотра)")
+    print(f"Сеть заблокирована: {'да' if state.get('network_blocked') else 'нет'}")
+    return 0
+
+
+def cmd_mode(args: list[str]) -> int:
+    if not args:
+        print("Доступные режимы:", ", ".join(core.VALID_MODES))
+        return 0
+    m = args[0].lower()
+    if m not in core.VALID_MODES:
+        print(f"Неизвестный режим: {m}. Доступно: {', '.join(core.VALID_MODES)}", file=sys.stderr)
+        return 2
+    need_root(["mode", m])
+    cfg = core.load_config()
+    cfg["mode"] = m
+    core.save_config(cfg)
+    print(f"Режим Шаббата: {m} — {MODES_RU[m]}")
+    # let the daemon pick it up immediately
+    daemon = "/usr/local/bin/jewos-sabbatd"
+    try:
+        subprocess.run(["systemctl", "try-restart", "jewos-sabbatd.service"], capture_output=True, timeout=10)
+    except Exception as e:
+        print(f"(не удалось перезапустить демон: {e})", file=sys.stderr)
+    if m == "strict":
+        print("В строгом режиме сеть будет заблокирована на время Шаббата / Йом Това.")
+    return 0
+
+
+def cmd_city(args: list[str]) -> int:
+    if not args:
+        cfg = core.load_config()
+        print("Текущий город:", cfg.get("city"))
+        for k, c in core.CITIES.items():
+            print(f"  {k:10s} {c['ru']} ({c['he']}) — свечи за {c['offset']} мин до заката")
+        return 0
+    c = args[0].lower()
+    if c not in core.CITIES:
+        print(f"Неизвестный город: {c}. Доступно: {', '.join(core.CITIES)}", file=sys.stderr)
+        return 2
+    need_root(["city", c])
+    cfg = core.load_config()
+    cfg["city"] = c
+    core.save_config(cfg)
+    print(f"Город: {core.CITIES[c]['ru']}")
+    return 0
+
+
+def cmd_preview(args: list[str]) -> int:
+    action = (args[0].lower() if args else "on")
+    if action in ("off", "stop", "0"):
+        need_root(["preview", "off"])
+        core.write_preview(None)
+        print("Предпросмотр Шаббата выключен.")
+        return 0
+    minutes = 30.0
+    if action not in ("on", "start", "1"):
+        try:
+            minutes = float(action)
+        except ValueError:
+            print("Использование: jewos-sabbat preview [on|off|МИНУТЫ]", file=sys.stderr)
+            return 2
+    need_root(["preview", str(minutes)])
+    core.write_preview({
+        "active": True,
+        "until": time.time() + minutes * 60 if minutes > 0 else None,
+        "expires_ts": time.time() + minutes * 60 if minutes > 0 else None,
+        "by": os.environ.get("SUDO_USER") or os.environ.get("USER") or "cli",
+    })
+    print(f"Предпросмотр Шаббата включён на {minutes:g} мин. Выключить: jewos-sabbat preview off")
+    return 0
+
+
+def cmd_next() -> int:
+    state = core.read_state() or core.build_state()
+    nxt = state.get("next")
+    if not nxt:
+        print("Следующий Шаббат не найден.")
+        return 0
+    kind = "Йом Тов" if nxt.get("kind") == "yomtov" else "Шаббат"
+    print(f"Следующий {kind}: {nxt.get('start_date_ru')} в {nxt.get('start_time')} (через {nxt.get('days_until')} дн.)")
+    print(f"  Свечи: {nxt.get('start_time')} · Авдала: {nxt.get('end_time')}")
+    if nxt.get("holiday"):
+        print(f"  Праздник: {nxt['holiday'].get('name_ru')} / {nxt['holiday'].get('name_he')}")
+    if nxt.get("parasha"):
+        p = nxt["parasha"]
+        print(f"  Параша: {p.get('ru') or p.get('en') or ''} / {p.get('he') or ''}")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, args = argv[0], argv[1:]
+    if cmd == "status":
+        return cmd_status("--json" in args or "-j" in args)
+    if cmd in ("mode", "set-mode"):
+        return cmd_mode(args)
+    if cmd == "city":
+        return cmd_city(args)
+    if cmd == "preview":
+        return cmd_preview(args)
+    if cmd == "next":
+        return cmd_next()
+    print(f"Неизвестная команда: {cmd}\n{__doc__}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

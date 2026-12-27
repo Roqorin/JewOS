@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=JewOS
+Description=JewOS — ночное небо Иерусалима, звезда Давида и сияние Шаббата
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/jewos
+ScriptFile=/usr/share/plymouth/themes/jewos/jewos.script

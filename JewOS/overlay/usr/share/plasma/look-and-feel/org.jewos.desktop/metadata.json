@@ -1,0 +1,20 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "JewOS Project"
+            }
+        ],
+        "Category": "",
+        "Description": "JewOS — Israel night sky, Star of David, gold and blue accents",
+        "Description[ru]": "JewOS — ночное небо Израиля, звезда Давида, золото и синий",
+        "Id": "org.jewos.desktop",
+        "License": "GPL-2.0+",
+        "Name": "JewOS",
+        "Name[ru]": "JewOS",
+        "Website": "https://www.debian.org/",
+        "X-Plasma-APIVersion": "2"
+    },
+    "Keywords": "Desktop;Workspace;Appearance;Israel;Hebrew;JewOS;"
+}

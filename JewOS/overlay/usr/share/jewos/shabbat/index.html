@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JewOS · Шаббат шалом</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="bg" aria-hidden="true"></div>
+<div class="veil" aria-hidden="true"></div>
+<div class="stars" aria-hidden="true"></div>
+
+<main class="stage">
+    <header class="top">
+        <div class="brand">
+            <svg class="brand-star" viewBox="0 0 256 256" aria-hidden="true">
+                <path d="M128 25.6 L216.68 179.2 L39.32 179.2 Z" fill="none" stroke="#eaf3ff" stroke-width="14" stroke-linejoin="round"/>
+                <path d="M128 230.4 L39.32 76.8 L216.68 76.8 Z" fill="none" stroke="#eaf3ff" stroke-width="14" stroke-linejoin="round"/>
+                <path d="M128 36.35 L207.37 173.82 L48.63 173.82 Z" fill="none" stroke="#f5d078" stroke-width="4.5" stroke-linejoin="round"/>
+                <path d="M128 219.65 L48.63 82.18 L207.37 82.18 Z" fill="none" stroke="#f5d078" stroke-width="4.5" stroke-linejoin="round"/>
+            </svg>
+            <span class="brand-name">JewOS</span>
+        </div>
+        <div class="top-meta">
+            <span class="chip chip-gold" id="modeBadge">РЕЖИМ ШАББАТА</span>
+            <span class="top-date" id="gregDate">—</span>
+        </div>
+    </header>
+
+    <section class="hero">
+        <div class="hero-text">
+            <div class="kicker" id="kicker">Shabbat Shalom</div>
+            <h1 class="hebrew-title" id="titleHe" dir="rtl" lang="he">שַׁבָּת שָׁלוֹם</h1>
+            <h2 class="russian-title" id="titleRu">Шаббат шалом!</h2>
+            <p class="holiday-line" id="holidayLine">Пусть этот Шаббат принесёт мир и радость в твой дом</p>
+
+            <div class="parasha-card" id="parashaCard">
+                <div class="parasha-label">ПАРАША НЕДЕЛИ</div>
+                <div class="parasha-row">
+                    <span class="parasha-ru" id="parashaRu">—</span>
+                    <span class="parasha-he" id="parashaHe" dir="rtl" lang="he">—</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="hero-side">
+            <div class="count-card">
+                <div class="count-head">
+                    <span class="label" id="countLabel">ДО АВДАЛЫ</span>
+                    <span class="pulse" aria-hidden="true"></span>
+                </div>
+                <div class="countdown" id="countdown">--:--:--</div>
+                <div class="count-sub" id="countSub">Осталось до исхода Шаббата</div>
+
+                <div class="times">
+                    <div class="time-block">
+                        <svg class="time-icon" viewBox="0 0 64 64" aria-hidden="true">
+                            <path d="M22 26 V8 M42 26 V8" stroke="#F5D77A" stroke-width="4" stroke-linecap="round" fill="none"/>
+                            <path d="M22 14 C14 12 14 2 22 1 C30 2 30 12 22 14 Z" fill="#FFD77A" opacity=".95"/>
+                            <path d="M42 14 C34 12 34 2 42 1 C50 2 50 12 42 14 Z" fill="#FFD77A" opacity=".95"/>
+                            <rect x="17" y="26" width="10" height="28" rx="3" fill="#EAF3FF"/>
+                            <rect x="37" y="26" width="10" height="28" rx="3" fill="#EAF3FF"/>
+                            <rect x="12" y="54" width="40" height="5" rx="2.5" fill="#F5D77A"/>
+                        </svg>
+                        <div class="time-text">
+                            <span>Зажигание свечей</span>
+                            <strong id="candleTime">—</strong>
+                        </div>
+                    </div>
+                    <div class="time-divider"></div>
+                    <div class="time-block">
+                        <svg class="time-icon" viewBox="0 0 64 64" aria-hidden="true">
+                            <path d="M18 10 H46 V22 C46 34 38 40 32 40 C26 40 18 34 18 22 Z" fill="none" stroke="#F5D77A" stroke-width="4" stroke-linejoin="round"/>
+                            <path d="M32 40 V52 M22 52 H42" stroke="#F5D77A" stroke-width="4" stroke-linecap="round"/>
+                            <path d="M18 18 C10 18 10 30 20 30" fill="none" stroke="#EAF3FF" stroke-width="3.5" stroke-linecap="round"/>
+                            <path d="M46 18 C54 18 54 30 44 30" fill="none" stroke="#EAF3FF" stroke-width="3.5" stroke-linecap="round"/>
+                            <path d="M25 2 C28 6 28 9 25 10 C22 9 22 6 25 2 Z" fill="#F5D77A" opacity=".9"/>
+                        </svg>
+                        <div class="time-text">
+                            <span>Авдала</span>
+                            <strong id="havdalahTime">—</strong>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="progress"><div class="progress-fill" id="progressBar"></div></div>
+
+                <div class="heb-date">
+                    <span class="heb-date-ru" id="hebFull">—</span>
+                    <span class="heb-date-he" id="hebFullHe" dir="rtl" lang="he">—</span>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <footer class="bottom">
+        <div class="bottom-left">
+            <span class="dot"></span>
+            <span id="statusNote">Свечи горят · сеть отдыхает</span>
+        </div>
+        <div class="bottom-center" id="parashaFooter">JewOS · Шаббат шалом</div>
+        <div class="bottom-right">
+            <svg class="pin" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 C8 2 5 5.2 5 9.2 C5 14.8 12 22 12 22 C12 22 19 14.8 19 9.2 C19 5.2 16 2 12 2 Z" fill="none" stroke="#F5D77A" stroke-width="1.8"/><circle cx="12" cy="9.2" r="2.4" fill="#F5D77A"/></svg>
+            <span id="cityLabel">Иерусалим</span>
+        </div>
+    </footer>
+</main>
+<script src="state.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

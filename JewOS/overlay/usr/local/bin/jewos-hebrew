@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""jewos-hebrew — JSON provider for the JewOS Hebrew calendar applet/CLI.
+
+Prints one JSON document:
+  { ok, now, hebrew, month: {title_ru, title_he, weeks:[...], headers...},
+    upcoming: [...], shabbat: {...}, parasha: {...}, state: {...},
+    city, cities }
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import date, datetime, timedelta
+
+LIB = "/usr/share/jewos/lib"
+if os.path.isdir(LIB) and LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+import jewos_core as core  # noqa: E402
+
+
+def build_payload(city: str | None = None, month_offset: int = 0) -> dict:
+    now = core.now_local()
+    cfg = core.load_config()
+    city_key = city if city in core.CITIES else cfg.get("city", "jerusalem")
+    today = now.date()
+    # optional month browsing (offset in Hebrew months)
+    grid_date = today
+    for _ in range(max(0, month_offset)):
+        h = core.to_hebrew(grid_date)
+        ny, nm = core._next_month(h.year, h.month)
+        grid_date = core.h2g(ny, nm, 1) or grid_date
+    for _ in range(max(0, -month_offset)):
+        h = core.to_hebrew(grid_date)
+        # previous month
+        if h.month == 7:  # Tishrei <- Elul of previous year
+            py, pm = h.year - 1, 6
+        elif h.month == 1:  # Nisan <- Adar / Adar II of same year
+            py, pm = h.year, (13 if core.is_leap(h.year) else 12)
+        else:
+            py, pm = h.year, h.month - 1
+        grid_date = core.h2g(py, pm, 1) or grid_date
+
+    hinfo = core.hebrew_info(today)
+    month = core.month_grid(grid_date, city_key)
+    month["offset"] = month_offset
+    sh = core.shabbat_summary(today, city_key)
+    sh_public = {
+        "date": sh["date"],
+        "date_ru": core.fmt_date_ru(date.fromisoformat(sh["date"])),
+        "parasha": sh["parasha"],
+        "candle_time": sh["candle_time"],
+        "havdalah_time": sh["havdalah_time"],
+        "candle_iso": sh["candle_iso"],
+        "havdalah_iso": sh["havdalah_iso"],
+    }
+    upcoming = core.upcoming_events(today, days=75, limit=8)
+    state = core.read_state() or core.build_state(now=now, cfg=cfg)
+    if state.get("city", {}).get("key") != city_key:
+        # when the user specified another city explicitly, compute state for it
+        c2 = dict(cfg)
+        c2["city"] = city_key
+        state = core.build_state(now=now, cfg=c2)
+
+    return {
+        "ok": True,
+        "now_ts": now.timestamp(),
+        "now_iso": now.isoformat(),
+        "clock": now.strftime("%H:%M"),
+        "date": today.isoformat(),
+        "date_ru": core.fmt_date_ru(today),
+        "weekday_ru": core.RU_WEEKDAYS[today.weekday()],
+        "hebrew": hinfo,
+        "month": month,
+        "upcoming": upcoming,
+        "shabbat": sh_public,
+        "parasha": sh["parasha"],
+        "holidays_today": core.events_for_date(today),
+        "state": {
+            "mode": state.get("mode"),
+            "phase": state.get("phase"),
+            "active": state.get("active"),
+            "title_ru": state.get("title_ru"),
+            "title_he": state.get("title_he"),
+            "message_ru": state.get("message_ru"),
+            "candle_time": state.get("candle_time"),
+            "havdalah_time": state.get("havdalah_time"),
+            "network_blocked": state.get("network_blocked"),
+            "preview": state.get("preview"),
+        },
+        "city": {"key": city_key, **{k: core.CITIES.get(city_key, core.CITIES["jerusalem"])[k] for k in ("ru", "he", "en", "offset")}},
+        "cities": [{"key": k, "ru": v["ru"], "he": v["he"], "offset": v["offset"]} for k, v in core.CITIES.items()],
+        "month_offset": month_offset,
+    }
+
+
+def text_report(p: dict) -> str:
+    h = p["hebrew"]
+    lines = [
+        f"{p['weekday_ru'].capitalize()}, {p['date_ru']}",
+        f"Еврейская дата: {h['full_ru']} · {h['full_he']}",
+        "",
+        f"{p['month']['title_ru']} / {p['month']['title_he']}",
+    ]
+    for week in p["month"]["weeks"]:
+        cells = []
+        for c in week:
+            if c is None:
+                cells.append("  .")
+            else:
+                mark = "*" if c["is_today"] else " "
+                cells.append(f"{c['day']:2d}{mark}")
+        lines.append(" ".join(cells))
+    sh = p["shabbat"]
+    para = sh.get("parasha") or {}
+    lines += [
+        "",
+        f"Ближайший Шаббат: {sh['date_ru']} · свечи {sh['candle_time']} · Авдала {sh['havdalah_time']}",
+        f"Параша: {para.get('ru') or para.get('en') or '—'} / {para.get('he') or '—'}",
+        f"Шаббат-режим: {p['state'].get('mode')} · {p['state'].get('message_ru')}",
+    ]
+    if p["upcoming"]:
+        lines.append("")
+        lines.append("Впереди:")
+        for e in p["upcoming"]:
+            lines.append(f"  {e['date_ru']} — {e['name_ru']} (через {e['days_until']} дн.)")
+    return "\n".join(lines)
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description="JewOS Hebrew calendar provider")
+    ap.add_argument("--city", default=None)
+    ap.add_argument("--month-offset", type=int, default=0)
+    ap.add_argument("--text", action="store_true", help="human readable output")
+    ap.add_argument("--indent", type=int, default=None)
+    args = ap.parse_args(argv)
+    payload = build_payload(args.city, args.month_offset)
+    if args.text:
+        print(text_report(payload))
+    else:
+        print(json.dumps(payload, ensure_ascii=False, separators=(",", ":") if args.indent is None else None, indent=args.indent))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,8 @@
+JewOS 1.0 — Israel live system (Debian 13.8 Trixie, KDE Plasma 6)
+
+ * Имя пользователя: user
+ * Пароль: live
+ * Переключение раскладки: Super+Space или Alt+Shift
+
+Режим Шаббата и праздников: jewos-sabbat status | jewos-sabbat mode kiosk
+Еврейский календарь: jewos-hebrew
